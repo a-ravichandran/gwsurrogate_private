@@ -1157,7 +1157,7 @@ class EccentricDecomposedSurrogateSingleMode(object):
         ti, tm, hi, hm = self._evaluate_modes(x, [(2, 2)])
         return ti, tm, hi[(2, 2)], hm[(2, 2)]
 
-    def _evaluate_modes(self, x, mode_list):
+    def _evaluate_modes(self, x, mode_list, return_dynamics=False):
         """Reconstruct selected modes using one common 22 orbital phase."""
         if not np.array_equal(self.dynamics_surrogate.domain,
                 self.inspiral_surrogate.domain):
@@ -1196,7 +1196,11 @@ class EccentricDecomposedSurrogateSingleMode(object):
                 h_inspiral[mode] = _splinterp(time_inspiral, time_sparse,
                         coorb_inspiral, ext=1) * np.exp(-.5j * mode[1] * phase)
                 h_merger[mode] = coorb_merger * np.exp(-.5j * mode[1] * merger['phase'])
-        return time_inspiral, time_merger, h_inspiral, h_merger
+        result = (time_inspiral, time_merger, h_inspiral, h_merger)
+        if return_dynamics:
+            return result + ({'radial_phase': self.dynamics_surrogate.domain.copy(),
+                              'time': np.array(time_sparse, copy=True)},)
+        return result
 
     def _stitch_inspiral_merger(self, time_inspiral, time_merger, h_inspiral, h_merger):
         """Blend over the middle half of matching overlap samples."""
@@ -1226,13 +1230,16 @@ class EccentricDecomposedSurrogateSingleMode(object):
             timesM=None, dfM=None, freqsM=None, mode_list=None, ellMax=None,
             precessing_opts=None, tidal_opts=None, par_dict=None,
             return_dynamics=False, do_not_align=False):
-        """Return selected stitched dimensionless modes and times, with no dynamics.
+        """Return selected stitched dimensionless modes and times.
 
         The native grid and phase convention follow the supplied inspiral and
         merger models. Dynamics plus time_shift_GPR map radial phase to time;
         inspiral phase is aligned at the merger's first sample. Use dtM or
-        timesM to resample the stitched waveform. Nonzero frequency cutoffs
-        and frequency reference alignment are not implemented in this step.
+        timesM to resample the stitched waveform. Frequency cutoffs and
+        frequency reference alignment are unsupported for this model.
+        When requested, dynamics contains the sparse inspiral radial_phase
+        grid and its shifted time map in dimensionless units. It has its own
+        sampling, independent of dtM/timesM, and has no merger dynamics.
         do_not_align retains the source convention during conversion checks.
         """
         if dfM is not None or freqsM is not None:
@@ -1255,16 +1262,16 @@ class EccentricDecomposedSurrogateSingleMode(object):
             raise ValueError('mode_list must contain distinct available modes.')
         if any(option is not None for option in (precessing_opts, tidal_opts, par_dict)):
             raise ValueError('Precessing, tidal and additional parameters are unsupported.')
-        if return_dynamics:
-            raise ValueError('Frame dynamics are not available for this model.')
         if fM_low not in (None, 0) or (not do_not_align and fM_ref not in (None, 0)):
-            raise ValueError('Nonzero frequency cutoffs/reference alignment are not implemented.')
+            raise ValueError('This model returns the full waveform; frequency cutoffs/reference alignment are unsupported.')
         if dtM is not None and timesM is not None:
             raise ValueError('Cannot specify both dtM and timesM.')
         if dtM is not None and (not np.isfinite(dtM) or dtM <= 0):
             raise ValueError('dtM must be finite and positive.')
 
-        ti, tm, hi, hm = self._evaluate_modes(x, mode_list)
+        evaluated = self._evaluate_modes(x, mode_list, return_dynamics=return_dynamics)
+        ti, tm, hi, hm = evaluated[:4]
+        dynamics = evaluated[4] if return_dynamics else None
         strain = {}
         for mode in mode_list:
             times, strain[mode] = self._stitch_inspiral_merger(ti, tm, hi[mode], hm[mode])
@@ -1280,9 +1287,9 @@ class EccentricDecomposedSurrogateSingleMode(object):
             count = int(np.floor((times[-1] - times[0]) / dtM)) + 1
             requested = times[0] + dtM * np.arange(count)
         else:
-            return times, strain, None
+            return times, strain, dynamics
         return requested, {mode: _splinterp(requested, times, hlm)
-                for mode, hlm in strain.items()}, None
+                for mode, hlm in strain.items()}, dynamics
 
 
 class AlignedSpinCoOrbitalFrameSurrogateTidal(AlignedSpinCoOrbitalFrameSurrogate):

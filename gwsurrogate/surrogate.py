@@ -1724,7 +1724,7 @@ class SurrogateEvaluator(object):
         mode_list=None, ellMax=None, inclination=None, phi_ref=0,
         precessing_opts=None, tidal_opts=None, par_dict=None,
         units='dimensionless', skip_param_checks=False,
-        taper_end_duration=None):
+        taper_end_duration=None, e=None, meanano=None, return_dynamics=False):
         r"""
     INPUT
     =====
@@ -1782,6 +1782,21 @@ class SurrogateEvaluator(object):
                 For time domain models, f_ref is used to determine a t_ref,
                 such that the orbital frequency in the coprecessing frame
                 equals f_ref/2 at t=t_ref.
+
+                For NRSurE_q4NoSpin, omit f_low/f_ref (zero is also accepted).
+                The full parameter-dependent waveform is returned using the
+                model's native phase convention, without frequency alignment.
+
+    e, meanano: Eccentricity and mean anomaly in radians for eccentric models.
+                Both are required for NRSurE_q4NoSpin. No wrapping is applied;
+                the loaded parameter space checks their allowed ranges.
+
+    return_dynamics:
+                For eccentric models, optionally return the sparse inspiral
+                radial_phase grid and its shifted time map (in M). Default:
+                False, returning None as the third output. This map retains
+                its own sampling even when waveform times or units change.
+                Precessing models use precessing_opts instead.
 
     dt, df :    Time/Frequency step size, specify at most one of dt/df,
                 depending on whether the surrogate is a time/frequency domain
@@ -1978,6 +1993,16 @@ class SurrogateEvaluator(object):
         diagram.
         """
 
+        # Nonhybrid eccentric models have parameter-dependent, fixed domains.
+        fixed_eccentric_domain = self.keywords['Eccentric'] and not self.keywords['Hybridized']
+        if fixed_eccentric_domain and (f_low not in (None, 0) or f_ref not in (None, 0)):
+            raise ValueError('This model returns the full waveform; f_low and f_ref are unsupported.')
+        if not self.keywords['Eccentric']:
+            if e is not None or meanano is not None:
+                raise ValueError('Eccentric parameters are unsupported for this model.')
+            if return_dynamics:
+                raise ValueError('Use precessing_opts to request dynamics for noneccentric models.')
+
         chiA0 = np.array(chiA0)
         chiB0 = np.array(chiB0)
 
@@ -2019,10 +2044,10 @@ class SurrogateEvaluator(object):
             if (df is not None) and (freqs is not None):
                 raise ValueError("Cannot specify both df and freqs.")
 
-            if (f_low is None):
+            if (f_low is None) and not fixed_eccentric_domain:
                 raise ValueError("f_low must be specified.")
 
-            if (f_ref is not None) and (f_ref < f_low):
+            if not fixed_eccentric_domain and (f_ref is not None) and (f_ref < f_low):
                 raise ValueError("f_ref cannot be lower than f_low.")
 
             if (mode_list is not None) and (ellMax is not None):
@@ -2040,8 +2065,12 @@ class SurrogateEvaluator(object):
                     par_dict)
 
 
-        x = self._get_intrinsic_parameters(q, chiA0, chiB0, precessing_opts,
-            tidal_opts, par_dict)
+        if self.keywords['Eccentric']:
+            x = self._get_intrinsic_parameters(q, chiA0, chiB0, precessing_opts,
+                tidal_opts, par_dict, e=e, meanano=meanano)
+        else:
+            x = self._get_intrinsic_parameters(q, chiA0, chiB0, precessing_opts,
+                tidal_opts, par_dict)
 
 
         # Get scalings from dimensionless units to mks units
@@ -2067,13 +2096,14 @@ class SurrogateEvaluator(object):
 
 
         # Get waveform modes and domain in dimensionless units
-        fM_low = f_low*t_scale
-        fM_ref = f_ref*t_scale
+        fM_low = None if fixed_eccentric_domain else f_low*t_scale
+        fM_ref = None if fixed_eccentric_domain else f_ref*t_scale
+        eccentric_opts = {'return_dynamics': return_dynamics} if self.keywords['Eccentric'] else {}
         domain, h, dynamics = self._sur_dimless(x, fM_low=fM_low,
             fM_ref=fM_ref, dtM=dtM, timesM=timesM, dfM=dfM,
             freqsM=freqsM, mode_list=mode_list, ellMax=ellMax,
             precessing_opts=precessing_opts, tidal_opts=tidal_opts,
-            par_dict=par_dict)
+            par_dict=par_dict, **eccentric_opts)
 
         # taper the last portion of the waveform, regardless of whether or not
         # this corresponds to inspiral, merger, or ringdown.
@@ -2139,7 +2169,89 @@ class SurrogateEvaluator(object):
         return domain, h, dynamics
 
 
+class NRSurE_q4NoSpin(SurrogateEvaluator):
+    r"""
+A class for the NRSurE_q4NoSpin surrogate model presented in Ravichandran et. al 2026, arxiv:<coming soon>.
 
+Nonspinning, nonhybrid eccentric waveforms. Supply zero spin vectors and both
+e and meanano (radians). Omit f_low/f_ref: the parameters set the full waveform
+length, and the phase follows the supplied inspiral/merger convention.
+The loaded data's parameter space supplies the q/e/meanano bounds.
+
+Load using an explicit local NRSurE_q4NoSpin.h5 path. No released download is
+registered yet. Basis tolerance options are currently unsupported.
+
+See the __call__ method for sampling, units, mode selection and optional
+return_dynamics. Dynamics contains only the sparse inspiral radial-phase/time
+map in dimensionless units, with no merger or spin-frame dynamics.
+   """
+
+    def __init__(self, h5filename, basis_tol_opts=None):
+        self.h5filename = h5filename
+        domain_type = 'Time'
+        keywords = {
+            'Precessing': False,
+            'Hybridized': False,
+            'Eccentric': True,
+            }
+        # soft_lims -> raise warning when outside lims
+        # hard_lim -> raise error when outside lims
+        # Format is [qMax, chiMax].
+        soft_param_lims = [4.01, 0.]
+        hard_param_lims = [4.01, 0.]
+        super(NRSurE_q4NoSpin, self).__init__(self.__class__.__name__, \
+            domain_type, keywords, soft_param_lims, hard_param_lims,
+            basis_tol_opts=basis_tol_opts)
+
+    def _load_dimless_surrogate(self, basis_tol_opts=None):
+        """
+        This function, which must be overriden for each derived class of
+        SurrogateEvaluator, handles the loading of the dimensionless surrogate.
+        This should return the loaded surrogate.
+        The loaded surrogate should have a __call__ function that returns the
+        dimensionless time/frequency array and dimensionless waveform modes.
+        The return value of this functions will be stored as
+        self._sur_dimless()
+        The __call__ function of self._sur_dimless() should take all inputs
+        passed to self._sur_dimless() in the __call__ function of this class.
+        """
+        if basis_tol_opts is not None:
+            raise ValueError('Basis tolerance options are unsupported for NRSurE_q4NoSpin.')
+        sur = new_surrogate.EccentricDecomposedSurrogateSingleMode()
+        with h5py.File(self.h5filename, 'r') as f:
+            sur.inspiral_surrogate._read_h5(f['inspiral'])
+            sur.merger_surrogate._read_h5(f['merger'])
+            sur.dynamics_surrogate._read_h5(f['dynamics'])
+            sur.time_shift_GPR._read_h5(f['time_shift_GPR'])
+        return sur
+
+    @staticmethod
+    def _check_spins(chiA0, chiB0):
+        if np.any(np.asarray(chiA0) != 0) or np.any(np.asarray(chiB0) != 0):
+            raise ValueError('The model does not support spins!')
+
+    def _check_params(self, q, chiA0, chiB0, precessing_opts, tidal_opts, par_dict):
+        self._check_spins(chiA0, chiB0)
+        super(NRSurE_q4NoSpin, self)._check_params(q, chiA0, chiB0,
+                precessing_opts, tidal_opts, par_dict)
+
+    def _get_intrinsic_parameters(self, q, chiA0, chiB0, precessing_opts,
+            tidal_opts, par_dict, e=None, meanano=None):
+        """
+        This function, which must be overriden for each derived class of
+        SurrogateEvaluator, puts all intrinsic parameters of the surrogate
+        into a single array.
+        For NRSurE_q4NoSpin: x = [q, e, meanano].
+        """
+        self._check_spins(chiA0, chiB0)
+        if e is None or meanano is None:
+            raise ValueError('Both e and meanano must be specified for this model.')
+        if not np.all(np.isfinite([q, e, meanano])):
+            raise ValueError('q, e and meanano must be finite.')
+        if par_dict is not None:
+            raise ValueError('Expected par_dict to be None.')
+        x = [q, e, meanano]
+        return x
 
 class NRHybSur3dq8(SurrogateEvaluator):
     r"""
@@ -2858,6 +2970,7 @@ further discussion on this point.
 #### NOTE: other classes maybe usable too, these just constitute
 ####       the default cases suitable for most people
 SURROGATE_CLASSES = {
+    "NRSurE_q4NoSpin": NRSurE_q4NoSpin,
     "NRHybSur3dq8": NRHybSur3dq8,
     "NRHybSur3dq8_CCE": NRHybSur3dq8_CCE,
     "NRHybSur2dq15": NRHybSur2dq15,
