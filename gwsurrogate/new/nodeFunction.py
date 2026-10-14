@@ -177,6 +177,14 @@ class NRHybSur2dq15Fit(pySurrogateFit):
 class NRSurE_q4NoSpin(pySurrogateFit):
     """Map physical [q, e, meanano] to fitted [e, meanano, log(q)]."""
 
+    def h5_prepare_subs(self):
+        if self.fit_data is not None and self.fit_data.get('fitType') in ('GPR', 'GPR_fast'):
+            # Only this model opts in; retain the saved fit-type convention.
+            self.fit_data['fitType'] = 'GPR_fast'
+            self.fitFunc = evaluate_fit.getCachedFitEvaluator(self.fit_data)
+        else:
+            super(NRSurE_q4NoSpin, self).h5_prepare_subs()
+
     def __call__(self, x):
         q, e, meanano = x
         return super(NRSurE_q4NoSpin, self).__call__([e, meanano, np.log(q)])
