@@ -1,5 +1,5 @@
 /**
- * _spline_interp.cpp — Fast natural cubic spline interpolation
+ * _spline_interp.cpp — Fast natural and not-a-knot cubic spline interpolation
  *
  * C++14 implementation.  Exposes the same extern "C" ABI as the original C
  * file so the Python ctypes wrapper (spline_interp_Cwrapper.py) is unchanged.
@@ -127,20 +127,20 @@ static int hunt(const double *const restrict data_x,
         lo = g;
         int increment = 1;
         hi = lo + increment;
-        while (hi <= last_interval && data_x[hi] < target) {
+        while (hi < data_size - 1 && data_x[hi] < target) {
             lo = hi;
             increment *= 2;
             hi = lo + increment;
         }
-        if (hi > last_interval) {
-            hi = last_interval;
+        if (hi > data_size - 1) {
+            hi = data_size - 1;
         }
     } else {
         /* Hunt downward */
         hi = g;
         int increment = 1;
         lo = hi - increment;
-        while (lo >= 0 && data_x[lo + 1] > target) {
+        while (lo >= 0 && data_x[lo] > target) {
             hi = lo;
             increment *= 2;
             lo = hi - increment;
@@ -180,6 +180,9 @@ struct spline_plan {
     double *h;              /* h[n-1]   interval widths        */
     double *inv_h;          /* inv_h[n-1] = 1/h[i]             */
     double *diag;           /* diag[n-2] factored interior diag */
+    bool    not_a_knot;
+    double  first_upper;
+    double  last_lower;
 };
 
 static size_t align_double(size_t nb) {
@@ -212,9 +215,11 @@ static size_t align_double(size_t nb) {
  * Thread safety: no global/static state.
  * ====================================================================== */
 static spline_plan *spline_prepare(const double *restrict data_x, long data_size,
-                                   int *err_out)
+                                   int *err_out, bool not_a_knot = false)
 {
-    if (data_size < 3) { *err_out = SPLINE_ERR_DATA_SIZE; return nullptr; }
+    if (data_size < (not_a_knot ? 4 : 3)) {
+        *err_out = SPLINE_ERR_DATA_SIZE; return nullptr;
+    }
 
     const long n  = data_size;
     const long nm = n - 1;   /* intervals       */
@@ -232,6 +237,7 @@ static spline_plan *spline_prepare(const double *restrict data_x, long data_size
     plan->mem    = mem;
     plan->data_x = data_x;
     plan->n      = n;
+    plan->not_a_knot = not_a_knot;
 
     unsigned char *ptr = mem + plan_sz;
     plan->h     = reinterpret_cast<double *>(ptr); ptr += h_sz;
@@ -250,7 +256,7 @@ static spline_plan *spline_prepare(const double *restrict data_x, long data_size
 #endif
     for (long i = 0; i < nm; ++i) {
         const double hi = data_x[i+1] - data_x[i];
-        if (SPLINE_UNLIKELY(hi == 0.0)) goto singular;
+        if (SPLINE_UNLIKELY(hi <= 0.0 || !std::isfinite(hi))) goto singular;
         h[i]     = hi;
         inv_h[i] = 1.0 / hi;
     }
@@ -269,11 +275,27 @@ static spline_plan *spline_prepare(const double *restrict data_x, long data_size
      *   diag[k] = 2*(h[k]+h[k+1]) - factor*h[k]
      */
     diag[0] = 2.0 * (h[0] + h[1]);
+    plan->first_upper = h[1];
+    plan->last_lower = h[ni-1];
+
+    if (not_a_knot) {
+        // Equal third derivatives across the first/last interior knots:
+        // c[0] = c[1] + h[0]/h[1] * (c[1] - c[2]), and its mirror.
+        // Eliminate these endpoints, retaining an (n-2) tridiagonal solve.
+        diag[0] = (h[0] + h[1]) * (2.0 + h[0] / h[1]);
+        plan->first_upper = h[1] - h[0] * h[0] / h[1];
+        plan->last_lower = h[ni-1] - h[ni] * h[ni] / h[ni-1];
+    }
 
     for (long k = 1; k < ni; ++k) {
         if (SPLINE_UNLIKELY(diag[k-1] == 0.0)) goto singular;
-        const double factor = h[k] / diag[k-1];
-        diag[k] = 2.0*(h[k] + h[k+1]) - factor*h[k];
+        const double lower = (k == ni-1) ? plan->last_lower : h[k];
+        const double upper = (k == 1) ? plan->first_upper : h[k];
+        double diagonal = 2.0 * (h[k] + h[k+1]);
+        if (not_a_knot && k == ni-1)
+            diagonal = (h[k] + h[k+1]) * (2.0 + h[k+1] / h[k]);
+        const double factor = lower / diag[k-1];
+        diag[k] = diagonal - factor * upper;
     }
     if (SPLINE_UNLIKELY(diag[ni-1] == 0.0)) goto singular;
 
@@ -367,14 +389,21 @@ static int spline_interp_multi_tmpl(
         rhs[0] = T(6.0) * spline_fma(y[2], inv_h[1],
                               spline_fma(-y[1], inv_h[1] + inv_h[0],
                                           y[0] * inv_h[0]));
+        if (plan->not_a_knot)
+            rhs[0] = 6.0 * ((y[2] - y[1]) * inv_h[1]
+                         - (y[1] - y[0]) * inv_h[0]);
 
         /* k=1..ni-1, i=2..n-2 */
         for (long k = 1; k < ni; ++k) {
             const long i   = k + 1;
-            const T    raw = T(6.0) * spline_fma(y[i+1], inv_h[i],
+            T raw = T(6.0) * spline_fma(y[i+1], inv_h[i],
                                          spline_fma(-y[i], inv_h[i] + inv_h[i-1],
                                                      y[i-1] * inv_h[i-1]));
-            const double factor = h[k] / diag_fac[k-1];
+            if (plan->not_a_knot)
+                raw = 6.0 * ((y[i+1] - y[i]) * inv_h[i]
+                           - (y[i] - y[i-1]) * inv_h[i-1]);
+            const double lower = (k == ni-1) ? plan->last_lower : h[k];
+            const double factor = lower / diag_fac[k-1];
             rhs[k] = raw - factor * rhs[k-1];
         }
 
@@ -383,7 +412,12 @@ static int spline_interp_multi_tmpl(
 
         for (long k = ni-2; k >= 0; --k) {
             const long i = k + 1;
-            c[i] = (rhs[k] - h[k+1] * c[i+1]) / diag_fac[k];
+            const double upper = (k == 0) ? plan->first_upper : h[k+1];
+            c[i] = (rhs[k] - upper * c[i+1]) / diag_fac[k];
+        }
+        if (plan->not_a_knot) {
+            c[0] = c[1] + (h[0] / h[1]) * (c[1] - c[2]);
+            c[n-1] = c[n-2] + (h[n-2] / h[n-3]) * (c[n-2] - c[n-3]);
         }
     }
 
@@ -455,11 +489,11 @@ template<typename T>
 static int run_spline_multi(
     long data_size, long out_size, long num_datasets,
     const double *data_x, const T *const *data_y,
-    const double *out_x, T *const *out_y)
+    const double *out_x, T *const *out_y, bool not_a_knot = false)
 {
     int err = SPLINE_OK;
     auto plan = std::unique_ptr<spline_plan, decltype(&spline_plan_free)>(
-        spline_prepare(data_x, data_size, &err), spline_plan_free);
+        spline_prepare(data_x, data_size, &err, not_a_knot), spline_plan_free);
     if (!plan) return err;
     return spline_interp_multi_tmpl<T>(plan.get(), data_y, out_x, out_y,
                                        out_size, num_datasets);
@@ -527,6 +561,35 @@ int spline_interp_multi_complex(const long data_size, const long out_size,
         auto co = reinterpret_cast<CD *const *>(out_y);
         return run_spline_multi<CD>(data_size, out_size, num_datasets,
                                     data_x, cy, out_x, co);
+    } catch (const std::bad_alloc &) { return SPLINE_ERR_OOM; }
+}
+
+// Additional entry points retain the original natural-spline ABI/defaults.
+int spline_interp_multi_notaknot(const long data_size, const long out_size,
+                                const long num_datasets,
+                                const double *data_x, const double *const *data_y,
+                                const double *out_x, double *const *out_y)
+{
+    if (out_size <= 0) return SPLINE_ERR_OUT_SIZE;
+    if (num_datasets <= 0) return SPLINE_ERR_NUM_DS;
+    try {
+        return run_spline_multi<double>(data_size, out_size, num_datasets,
+                                        data_x, data_y, out_x, out_y, true);
+    } catch (const std::bad_alloc &) { return SPLINE_ERR_OOM; }
+}
+
+int spline_interp_multi_complex_notaknot(const long data_size, const long out_size,
+                                        const long num_datasets,
+                                        const double *data_x, const double *const *data_y,
+                                        const double *out_x, double *const *out_y)
+{
+    if (out_size <= 0) return SPLINE_ERR_OUT_SIZE;
+    if (num_datasets <= 0) return SPLINE_ERR_NUM_DS;
+    try {
+        using CD = std::complex<double>;
+        return run_spline_multi<CD>(data_size, out_size, num_datasets, data_x,
+                                    reinterpret_cast<const CD *const *>(data_y), out_x,
+                                    reinterpret_cast<CD *const *>(out_y), true);
     } catch (const std::bad_alloc &) { return SPLINE_ERR_OOM; }
 }
 

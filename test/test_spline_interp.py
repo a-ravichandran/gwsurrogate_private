@@ -7,7 +7,7 @@ Verifies `interpolate` and `interpolate_many` against scipy CubicSpline
 
 import numpy as np
 import pytest
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, InterpolatedUnivariateSpline
 
 from gwsurrogate.spline_interp_Cwrapper import interpolate, interpolate_many, interpolate_many_complex
 
@@ -17,6 +17,80 @@ from gwsurrogate.spline_interp_Cwrapper import interpolate, interpolate_many, in
 # ---------------------------------------------------------------------------
 
 RNG = np.random.default_rng(42)
+
+
+@pytest.mark.parametrize('n', [4, 5, 37])
+@pytest.mark.parametrize('complex_data', [False, True])
+def test_notaknot_matches_fitpack(n, complex_data):
+    rng = np.random.default_rng(2468 + n)
+    x = -7000 + np.cumsum(rng.uniform(.03, 2., n))
+    u = x - x[0]
+    y = np.stack([np.sin(u), np.cos(.2*u) + .01*u**3])
+    if complex_data:
+        y = y + 1.j * np.stack([np.cos(u), np.sin(.2*u)])
+    xnew = np.concatenate([x, rng.uniform(x[0], x[-1], 123)])
+    rng.shuffle(xnew)  # Exercise lookup in both directions and exact knots.
+    function = interpolate_many_complex if complex_data else interpolate_many
+    result = function(xnew, x, y, bc_type='not-a-knot')
+    for index, row in enumerate(y):
+        expected = InterpolatedUnivariateSpline(x, row.real)(xnew)
+        if complex_data:
+            expected = expected + 1.j * InterpolatedUnivariateSpline(x, row.imag)(xnew)
+        np.testing.assert_allclose(result[index], expected, rtol=1e-11, atol=1e-11)
+
+
+def test_notaknot_reproduces_cubic_at_boundaries():
+    x = np.array([-2., -.8, .15, 2., 4.])
+    y = x**3 - 2*x**2 + .7*x + 4
+    xnew = np.linspace(x[0], x[-1], 101)
+    expected = xnew**3 - 2*xnew**2 + .7*xnew + 4
+    np.testing.assert_allclose(interpolate(xnew, x, y, bc_type='not-a-knot'),
+                               expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize('complex_data', [False, True])
+def test_natural_unsorted_queries_match_scipy(complex_data):
+    rng = np.random.default_rng(998)
+    x = np.cumsum(rng.uniform(.05, 1., 37))
+    y = np.sin(x)[np.newaxis, :]
+    if complex_data:
+        y = y + 1.j * np.cos(x)[np.newaxis, :]
+    xnew = np.r_[x[-1], x[0], rng.uniform(x[0], x[-1], 130)]
+    function = interpolate_many_complex if complex_data else interpolate_many
+    np.testing.assert_allclose(function(xnew, x, y)[0],
+                               CubicSpline(x, y[0], bc_type='natural')(xnew),
+                               rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.parametrize('complex_data', [False, True])
+def test_notaknot_model_extrapolation(complex_data):
+    from gwsurrogate.new.surrogate import _splinterp_Cwrapper_notaknot, _splinterp
+    x = np.array([-3., -2.8, -.9, 1.1, 2.])
+    y = np.sin(x)
+    if complex_data:
+        y = y + 1.j * np.cos(x)
+    xnew = np.array([x[0] - .01, x[0], -2.7, 0., x[-1], x[-1] + .01])
+    for ext in (1, 'const'):
+        np.testing.assert_allclose(_splinterp_Cwrapper_notaknot(xnew, x, y, ext=ext),
+                                   _splinterp(xnew, x, y, ext=ext), rtol=1e-12, atol=1e-12)
+    for outside in (xnew[:1], xnew[-1:]):
+        np.testing.assert_allclose(_splinterp_Cwrapper_notaknot(outside, x, y, ext=1), 0.)
+
+
+@pytest.mark.parametrize('function', [interpolate_many, interpolate_many_complex])
+def test_notaknot_rejects_bad_inputs(function):
+    x = np.array([0., .3, .8, 1.])
+    y = np.sin(x)[np.newaxis, :]
+    with pytest.raises(ValueError, match='at least 4 knots'):
+        function(np.array([.2]), x[:3], y[:, :3], bc_type='not-a-knot')
+    with pytest.raises(ValueError, match='bc_type'):
+        function(np.array([.2]), x, y, bc_type='clamped')
+    with pytest.raises(ValueError, match='per knot'):
+        function(np.array([.2]), x, y[:, :3], bc_type='not-a-knot')
+    with pytest.raises(RuntimeError, match='outside data range'):
+        function(np.array([-1.]), x, y, bc_type='not-a-knot')
+    with pytest.raises(RuntimeError, match='non-monotonic knots'):
+        function(np.array([.2]), x[::-1], y[:, ::-1], bc_type='not-a-knot')
 
 
 def _natural_scipy(x, y, xnew):

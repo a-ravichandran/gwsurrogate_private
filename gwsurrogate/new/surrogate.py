@@ -83,25 +83,41 @@ def _splinterp(xout, xin, yin, k=3, ext='const'):
     else:
         return _iuspline(xin, yin, k=k, ext=ext)(xout)
 
-def _splinterp_Cwrapper_many_complex(xout, xin, yin):
+def _splinterp_Cwrapper_many_complex(xout, xin, yin, bc_type='natural'):
     """Interpolate multiple complex128 datasets sharing the same x-grid.
     Uses natural cubic spline boundary conditions."""
-    return spline_interp_Cwrapper.interpolate_many_complex(xout, xin, yin)
+    return spline_interp_Cwrapper.interpolate_many_complex(xout, xin, yin, bc_type=bc_type)
 
-def _splinterp_Cwrapper(xout, xin, yin):
+def _splinterp_Cwrapper(xout, xin, yin, bc_type='natural'):
     """Uses splines with a wrapper to interpolate real or complex data.
-    Uses natural boundary conditions instead of not-a-knot boundary conditions
-    like InterpolatedUnivariateSpline."""
+    Uses natural boundary conditions by default; bc_type='not-a-knot' matches
+    InterpolatedUnivariateSpline."""
     if len(xin) != len(yin):
         raise Exception('Expected x and y input lengths to match.')
     if np.iscomplexobj(yin):
         if yin.ndim == 1:
             # interpolate_many_complex expects a 2D (n_datasets, N) array.
             # Reshape to (1, N) without copying, then return the single output row.
-            return _splinterp_Cwrapper_many_complex(xout, xin, yin[np.newaxis, :])[0]
-        return _splinterp_Cwrapper_many_complex(xout, xin, yin)
+            return _splinterp_Cwrapper_many_complex(xout, xin, yin[np.newaxis, :], bc_type=bc_type)[0]
+        return _splinterp_Cwrapper_many_complex(xout, xin, yin, bc_type=bc_type)
     else:
-        return spline_interp_Cwrapper.interpolate(xout, xin, yin)
+        return spline_interp_Cwrapper.interpolate(xout, xin, yin, bc_type=bc_type)
+
+
+def _splinterp_Cwrapper_notaknot(xout, xin, yin, ext='const'):
+    """Compiled not-a-knot interpolation with zero or constant extrapolation."""
+    if ext not in (1, 'const'):
+        raise ValueError("Expected ext=1 (zero) or ext='const'")
+    inside = (xout >= xin[0]) & (xout <= xin[-1])
+    if np.all(inside) and len(xout):
+        return _splinterp_Cwrapper(xout, xin, yin, bc_type='not-a-knot')
+    result = np.zeros(len(xout), dtype=np.result_type(yin, np.float64))
+    if np.any(inside):
+        result[inside] = _splinterp_Cwrapper(xout[inside], xin, yin, bc_type='not-a-knot')
+    if ext == 'const':
+        result[xout < xin[0]] = yin[0]
+        result[xout > xin[-1]] = yin[-1]
+    return result
 
 def _splinterp_Cwrapper_many(xout, xin, yin):
     """Batch spline interpolation for multiple datasets sharing the same x grid.
@@ -1178,8 +1194,8 @@ class EccentricDecomposedSurrogateSingleMode(object):
         # Match the reference's not-a-knot spline and zero extrapolation.
         # A natural spline of the complex strain changes the waveform.
         inspiral = self.inspiral_surrogate._eval_sur(x, (2, 2))[0]
-        amp = _splinterp(time_inspiral, time_sparse, inspiral['amp'], ext=1)
-        phase = _splinterp(time_inspiral, time_sparse, inspiral['phase'], ext=1)
+        amp = _splinterp_Cwrapper_notaknot(time_inspiral, time_sparse, inspiral['amp'], ext=1)
+        phase = _splinterp_Cwrapper_notaknot(time_inspiral, time_sparse, inspiral['phase'], ext=1)
         phase -= phase[np.argmin(np.abs(time_inspiral - time_merger[0]))]
         merger = self.merger_surrogate._eval_sur(x, (2, 2))[0]
         h_inspiral, h_merger = {}, {}
@@ -1193,7 +1209,7 @@ class EccentricDecomposedSurrogateSingleMode(object):
                 # Missing real/imaginary parts are zero for the m=0 modes.
                 coorb_inspiral = insp.get('re', 0) + 1.j * insp.get('im', 0)
                 coorb_merger = merg.get('re', 0) + 1.j * merg.get('im', 0)
-                h_inspiral[mode] = _splinterp(time_inspiral, time_sparse,
+                h_inspiral[mode] = _splinterp_Cwrapper_notaknot(time_inspiral, time_sparse,
                         coorb_inspiral, ext=1) * np.exp(-.5j * mode[1] * phase)
                 h_merger[mode] = coorb_merger * np.exp(-.5j * mode[1] * merger['phase'])
         result = (time_inspiral, time_merger, h_inspiral, h_merger)
@@ -1288,7 +1304,7 @@ class EccentricDecomposedSurrogateSingleMode(object):
             requested = times[0] + dtM * np.arange(count)
         else:
             return times, strain, dynamics
-        return requested, {mode: _splinterp(requested, times, hlm)
+        return requested, {mode: _splinterp_Cwrapper_notaknot(requested, times, hlm)
                 for mode, hlm in strain.items()}, dynamics
 
 
