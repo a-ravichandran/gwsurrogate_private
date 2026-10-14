@@ -3,6 +3,7 @@
 import numpy as np
 import os
 import unittest
+from unittest.mock import patch
 
 if __package__ in ("", None): # py2 and py3 compatible
   # setting __package__ to gwsurrogate.new so relative imports work
@@ -262,3 +263,76 @@ class Eccentric22Tester(unittest.TestCase):
                         {'timesM': [-2, -3]}, {'fM_low': .01}):
             with self.assertRaises(ValueError):
                 model([2., .2, .5], **options)
+
+
+class EccentricHigherModeTester(unittest.TestCase):
+
+    def setUp(self):
+        domain = np.linspace(-10.05, -.05, 101)
+        merger = np.arange(-2., 2.1, .1)
+        params = surrogate.ParamSpace('analytic', [
+            surrogate.ParamDim('q', 1., 4.), surrogate.ParamDim('e', 0., .35),
+            surrogate.ParamDim('meanano', 0., 2 * np.pi)])
+
+        def piece(values):
+            node = nodeFunction.NodeFunction('constant', nodeFunction.DummyNodeFunction(1.))
+            return np.asarray(values)[None, :], [node]
+
+        def modes(t, merger=False):
+            return {
+                (2, 2): {'amp': piece(np.ones(len(t))), 'phase': piece(t ** 2)},
+                (3, 3): {'re': piece((4 + .03 * t) if merger else (2 + .01 * t)),
+                         'im': piece((5 + .04 * t) if merger else (3 + .02 * t))},
+                (2, 0): {'re': piece(.5 + .05 * t)},
+                (3, 0): {'im': piece(-.75 + .06 * t)},
+            }
+
+        self.model = surrogate.EccentricDecomposedSurrogateSingleMode(
+            domain_inspiral=domain, domain_merger=merger, param_space=params,
+            coorb_mode_data_inspiral=modes(domain), coorb_mode_data_merger=modes(merger, True),
+            dynamics_surrogate=surrogate.SingleFunctionSurrogate('time', domain, params, *piece(domain)),
+            time_shift_GPR=nodeFunction.NodeFunction('shift', nodeFunction.DummyNodeFunction(-1.)))
+        self.x = [2., .2, .5]
+
+    def test_common_phase_and_pure_m0_components(self):
+        ti, tm, hi, hm = self.model._evaluate_modes(self.x, self.model.inspiral_surrogate.sur_keys)
+        sparse_time = ti + 1
+        phase = sparse_time ** 2 - 1
+        expected = (2 + .01 * sparse_time + 1.j * (3 + .02 * sparse_time)) * np.exp(-1.5j * phase)
+        np.testing.assert_allclose(hi[(3, 3)], expected, rtol=0, atol=1e-11)
+        expected_merger = (4 + .03 * tm + 1.j * (5 + .04 * tm)) * np.exp(-1.5j * tm ** 2)
+        np.testing.assert_allclose(hm[(3, 3)], expected_merger, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(hi[(2, 0)], .5 + .05 * sparse_time, rtol=0, atol=1e-13)
+        np.testing.assert_allclose(hi[(3, 0)], 1.j * (-.75 + .06 * sparse_time), rtol=0, atol=1e-13)
+        for h in (hi, hm):
+            np.testing.assert_array_equal(h[(2, 0)].imag, 0.)
+            np.testing.assert_array_equal(h[(3, 0)].real, 0.)
+
+    def test_selection_sampling_and_repeated_calls(self):
+        time, all_modes, _ = self.model(self.x, do_not_align=True)
+        selected = [(3, 3), (2, 0)]
+        with patch.object(self.model.inspiral_surrogate, '_eval_sur',
+                          wraps=self.model.inspiral_surrogate._eval_sur) as evaluate:
+            ts, subset, _ = self.model(self.x, mode_list=selected, do_not_align=True)
+            self.assertEqual([call.args[1] for call in evaluate.call_args_list], [(2, 2), *selected])
+        np.testing.assert_array_equal(ts, time)
+        self.assertEqual(list(subset), selected)
+        for mode in selected:
+            np.testing.assert_array_equal(subset[mode], all_modes[mode])
+        _, ell2, _ = self.model(self.x, ellMax=2)
+        self.assertEqual(set(ell2), {(2, 2), (2, 0)})
+        requested = time[::3].copy()
+        returned, sampled, _ = self.model(self.x, mode_list=selected, timesM=requested)
+        np.testing.assert_array_equal(returned, requested)
+        np.testing.assert_array_equal(requested, time[::3])
+        for mode in selected:
+            np.testing.assert_allclose(sampled[mode], all_modes[mode][::3], rtol=0, atol=1e-13)
+        for options in ({'mode_list': []}, {'mode_list': [(9, 9)]},
+                        {'mode_list': [(2, 2), (2, 2)]}, {'ellMax': 4}, {'ellMax': 2.5},
+                        {'ellMax': 2, 'mode_list': [(2, 2)]}):
+            with self.assertRaises(ValueError):
+                self.model(self.x, **options)
+        tr, repeated, _ = self.model(self.x, do_not_align=True)
+        np.testing.assert_array_equal(tr, time)
+        for mode in all_modes:
+            np.testing.assert_array_equal(repeated[mode], all_modes[mode])

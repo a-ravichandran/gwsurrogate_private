@@ -1090,15 +1090,13 @@ class EccentricDecomposedSurrogateSingleMode(object):
 
         """
         self.mode_type = 'identity'
-        many_function_components_inspiral = {}
-        many_function_components_inspiral[(2,2)] = ('identity', \
-            coorb_mode_data_inspiral[(2,2)], {})
+        many_function_components_inspiral = {mode: ('identity', pieces, {})
+                for mode, pieces in coorb_mode_data_inspiral.items()}
         self.inspiral_surrogate = ManyFunctionSurrogate(name,
                 domain_inspiral, param_space, {}, many_function_components_inspiral,
                 self.mode_type)
-        many_function_components_merger = {}
-        many_function_components_merger[(2,2)] = ('identity', \
-            coorb_mode_data_merger[(2,2)], {})
+        many_function_components_merger = {mode: ('identity', pieces, {})
+                for mode, pieces in coorb_mode_data_merger.items()}
         self.merger_surrogate = ManyFunctionSurrogate(name,
                 domain_merger, param_space, {}, many_function_components_merger,
                 self.mode_type)
@@ -1156,6 +1154,11 @@ class EccentricDecomposedSurrogateSingleMode(object):
 
     def _evaluate_22(self, x):
         """Evaluate both 22 pieces with the source's time and phase conventions."""
+        ti, tm, hi, hm = self._evaluate_modes(x, [(2, 2)])
+        return ti, tm, hi[(2, 2)], hm[(2, 2)]
+
+    def _evaluate_modes(self, x, mode_list):
+        """Reconstruct selected modes using one common 22 orbital phase."""
         if not np.array_equal(self.dynamics_surrogate.domain,
                 self.inspiral_surrogate.domain):
             raise ValueError('Inspiral and dynamics domains must agree.')
@@ -1179,9 +1182,21 @@ class EccentricDecomposedSurrogateSingleMode(object):
         phase = _splinterp(time_inspiral, time_sparse, inspiral['phase'], ext=1)
         phase -= phase[np.argmin(np.abs(time_inspiral - time_merger[0]))]
         merger = self.merger_surrogate._eval_sur(x, (2, 2))[0]
-        return (time_inspiral, time_merger,
-                amp * np.exp(-1.j * phase),
-                merger['amp'] * np.exp(-1.j * merger['phase']))
+        h_inspiral, h_merger = {}, {}
+        for mode in mode_list:
+            if mode == (2, 2):
+                h_inspiral[mode] = amp * np.exp(-1.j * phase)
+                h_merger[mode] = merger['amp'] * np.exp(-1.j * merger['phase'])
+            else:
+                insp = self.inspiral_surrogate._eval_sur(x, mode)[0]
+                merg = self.merger_surrogate._eval_sur(x, mode)[0]
+                # Missing real/imaginary parts are zero for the m=0 modes.
+                coorb_inspiral = insp.get('re', 0) + 1.j * insp.get('im', 0)
+                coorb_merger = merg.get('re', 0) + 1.j * merg.get('im', 0)
+                h_inspiral[mode] = _splinterp(time_inspiral, time_sparse,
+                        coorb_inspiral, ext=1) * np.exp(-.5j * mode[1] * phase)
+                h_merger[mode] = coorb_merger * np.exp(-.5j * mode[1] * merger['phase'])
+        return time_inspiral, time_merger, h_inspiral, h_merger
 
     def _stitch_inspiral_merger(self, time_inspiral, time_merger, h_inspiral, h_merger):
         """Blend over the middle half of matching overlap samples."""
@@ -1211,7 +1226,7 @@ class EccentricDecomposedSurrogateSingleMode(object):
             timesM=None, dfM=None, freqsM=None, mode_list=None, ellMax=None,
             precessing_opts=None, tidal_opts=None, par_dict=None,
             return_dynamics=False, do_not_align=False):
-        """Return stitched dimensionless 22 strain and times, with no dynamics.
+        """Return selected stitched dimensionless modes and times, with no dynamics.
 
         The native grid and phase convention follow the supplied inspiral and
         merger models. Dynamics plus time_shift_GPR map radial phase to time;
@@ -1222,10 +1237,22 @@ class EccentricDecomposedSurrogateSingleMode(object):
         """
         if dfM is not None or freqsM is not None:
             raise ValueError('Frequency sampling is not supported for a time-domain model.')
-        if mode_list is not None and mode_list != [(2, 2)]:
-            raise ValueError('Only the (2, 2) mode is supported at this time.')
-        if ellMax is not None and ellMax != 2:
-            raise ValueError('Only ellMax=2 is supported at this time.')
+        available = self.inspiral_surrogate.sur_keys
+        if (set(available) != set(self.merger_surrogate.sur_keys)
+                or (2, 2) not in available):
+            raise ValueError('Inspiral/merger modes must agree and contain (2, 2).')
+        if mode_list is not None and ellMax is not None:
+            raise ValueError('Cannot specify both mode_list and ellMax.')
+        if ellMax is not None:
+            if (not isinstance(ellMax, (int, np.integer)) or ellMax < 2
+                    or ellMax > max(mode[0] for mode in available)):
+                raise ValueError('ellMax must be an integer within the available mode range.')
+            mode_list = [mode for mode in available if mode[0] <= ellMax]
+        else:
+            mode_list = list(available) if mode_list is None else [tuple(mode) for mode in mode_list]
+        if (not mode_list or len(set(mode_list)) != len(mode_list)
+                or any(mode not in available for mode in mode_list)):
+            raise ValueError('mode_list must contain distinct available modes.')
         if any(option is not None for option in (precessing_opts, tidal_opts, par_dict)):
             raise ValueError('Precessing, tidal and additional parameters are unsupported.')
         if return_dynamics:
@@ -1237,7 +1264,10 @@ class EccentricDecomposedSurrogateSingleMode(object):
         if dtM is not None and (not np.isfinite(dtM) or dtM <= 0):
             raise ValueError('dtM must be finite and positive.')
 
-        times, strain = self._stitch_inspiral_merger(*self._evaluate_22(x))
+        ti, tm, hi, hm = self._evaluate_modes(x, mode_list)
+        strain = {}
+        for mode in mode_list:
+            times, strain[mode] = self._stitch_inspiral_merger(ti, tm, hi[mode], hm[mode])
         if timesM is not None:
             requested = np.array(timesM, dtype=float, copy=True)
             if (requested.ndim != 1 or len(requested) == 0
@@ -1250,8 +1280,9 @@ class EccentricDecomposedSurrogateSingleMode(object):
             count = int(np.floor((times[-1] - times[0]) / dtM)) + 1
             requested = times[0] + dtM * np.arange(count)
         else:
-            return times, {(2, 2): strain}, None
-        return requested, {(2, 2): _splinterp(requested, times, strain)}, None
+            return times, strain, None
+        return requested, {mode: _splinterp(requested, times, hlm)
+                for mode, hlm in strain.items()}, None
 
 
 class AlignedSpinCoOrbitalFrameSurrogateTidal(AlignedSpinCoOrbitalFrameSurrogate):
