@@ -128,6 +128,27 @@ def _splinterp_Cwrapper_many(xout, xin, yin):
         return spline_interp_Cwrapper.interpolate_many(xout, xin, yin)
 
 
+def _splinterp_Cwrapper_many_notaknot(xout, xin, yin, ext='const'):
+    """Batch not-a-knot splines, preserving zero or constant extrapolation."""
+    if ext not in (1, 'const'):
+        raise ValueError("Expected ext=1 (zero) or ext='const'")
+    yin = np.asarray(yin)
+    if yin.ndim != 2 or not len(yin) or yin.shape[1] != len(xin):
+        raise ValueError('Expected nonempty datasets with one y value per knot')
+    interpolate = (spline_interp_Cwrapper.interpolate_many_complex
+            if np.iscomplexobj(yin) else spline_interp_Cwrapper.interpolate_many)
+    inside = (xout >= xin[0]) & (xout <= xin[-1])
+    if np.all(inside) and len(xout):
+        return interpolate(xout, xin, yin, bc_type='not-a-knot')
+    result = np.zeros((len(yin), len(xout)), dtype=np.result_type(yin, np.float64))
+    if np.any(inside):
+        result[:, inside] = interpolate(xout[inside], xin, yin, bc_type='not-a-knot')
+    if ext == 'const':
+        result[:, xout < xin[0]] = yin[:, :1]
+        result[:, xout > xin[-1]] = yin[:, -1:]
+    return result
+
+
 class ParamDim(SimpleH5Object):
     """
     A helper class containing the information and functions for a single
@@ -1194,24 +1215,30 @@ class EccentricDecomposedSurrogateSingleMode(object):
         # Match the reference's not-a-knot spline and zero extrapolation.
         # A natural spline of the complex strain changes the waveform.
         inspiral = self.inspiral_surrogate._eval_sur(x, (2, 2))[0]
-        amp = _splinterp_Cwrapper_notaknot(time_inspiral, time_sparse, inspiral['amp'], ext=1)
-        phase = _splinterp_Cwrapper_notaknot(time_inspiral, time_sparse, inspiral['phase'], ext=1)
+        amp, phase = _splinterp_Cwrapper_many_notaknot(time_inspiral, time_sparse,
+                [inspiral['amp'], inspiral['phase']], ext=1)
         phase -= phase[np.argmin(np.abs(time_inspiral - time_merger[0]))]
         merger = self.merger_surrogate._eval_sur(x, (2, 2))[0]
+        coorb_modes = [mode for mode in mode_list if mode != (2, 2)]
+        coorb_inspiral, coorb_merger = {}, {}
+        if coorb_modes:
+            datasets = []
+            for mode in coorb_modes:
+                insp = self.inspiral_surrogate._eval_sur(x, mode)[0]
+                merg = self.merger_surrogate._eval_sur(x, mode)[0]
+                # Missing real/imaginary parts are zero for the m=0 modes.
+                datasets.append(insp.get('re', 0) + 1.j * insp.get('im', 0))
+                coorb_merger[mode] = merg.get('re', 0) + 1.j * merg.get('im', 0)
+            coorb_inspiral = dict(zip(coorb_modes,
+                    _splinterp_Cwrapper_many_notaknot(time_inspiral, time_sparse, datasets, ext=1)))
         h_inspiral, h_merger = {}, {}
         for mode in mode_list:
             if mode == (2, 2):
                 h_inspiral[mode] = amp * np.exp(-1.j * phase)
                 h_merger[mode] = merger['amp'] * np.exp(-1.j * merger['phase'])
             else:
-                insp = self.inspiral_surrogate._eval_sur(x, mode)[0]
-                merg = self.merger_surrogate._eval_sur(x, mode)[0]
-                # Missing real/imaginary parts are zero for the m=0 modes.
-                coorb_inspiral = insp.get('re', 0) + 1.j * insp.get('im', 0)
-                coorb_merger = merg.get('re', 0) + 1.j * merg.get('im', 0)
-                h_inspiral[mode] = _splinterp_Cwrapper_notaknot(time_inspiral, time_sparse,
-                        coorb_inspiral, ext=1) * np.exp(-.5j * mode[1] * phase)
-                h_merger[mode] = coorb_merger * np.exp(-.5j * mode[1] * merger['phase'])
+                h_inspiral[mode] = coorb_inspiral[mode] * np.exp(-.5j * mode[1] * phase)
+                h_merger[mode] = coorb_merger[mode] * np.exp(-.5j * mode[1] * merger['phase'])
         result = (time_inspiral, time_merger, h_inspiral, h_merger)
         if return_dynamics:
             return result + ({'radial_phase': self.dynamics_surrogate.domain.copy(),
