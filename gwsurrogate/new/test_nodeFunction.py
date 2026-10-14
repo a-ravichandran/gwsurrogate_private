@@ -7,7 +7,7 @@ import unittest
 if __package__ in ("", None): # py2 and py3 compatible
   print("setting __package__ to gwsurrogate.new so relative imports work")
   __package__="gwsurrogate.new"
-from .nodeFunction import DummyNodeFunction, Polyfit1D
+from .nodeFunction import DummyNodeFunction, Polyfit1D, NodeFunction, NRSurE_q4NoSpin
 from gwsurrogate import parametric_funcs as pf
 
 TEST_FILE = 'test.h5' # Gets created and deleted
@@ -90,3 +90,29 @@ class Polyfit1DTester(BaseTest):
         self._test(inputs, 4, 'ampfitfn4_1d')
         self._test(inputs, 5, 'nuSingularPlusPolynomial')
         self._test(inputs, 5, 'nuSingular2TermsPlusPolynomial')
+
+
+class NRSurEFitTester(BaseTest):
+
+    def test_physical_parameters_and_registered_round_trip(self):
+        # An analytic fit with distinct coefficients detects parameter-order
+        # errors. Its physical inputs differ from the saved fit coordinates.
+        fit_data = {
+            'bfTypes': ['polynomial'] * 3,
+            'minVals': [-1., -1., -1.],
+            'maxVals': [1., 1., 1.],
+            'bfOrders': np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]]),
+            'coefs': np.array([1., 2., 3.]),
+        }
+        original = NodeFunction('analytic', NRSurE_q4NoSpin('analytic', fit_data))
+        self.assertEqual(original.node_class, 'NRSurE_q4NoSpin')
+        original.save(TEST_FILE)
+        reloaded = NodeFunction()
+        reloaded.load(TEST_FILE)
+        self.assertIsInstance(reloaded.node_function, NRSurE_q4NoSpin)
+        for x, expected in [
+                ([np.exp(.4), .1, .7], 2.7),
+                ([1., .2, 1.], 2.2),
+                (np.array([np.exp(.8), .3, .2]), 3.1)]:
+            np.testing.assert_allclose(original(x), expected, rtol=0, atol=1e-14)
+            np.testing.assert_allclose(reloaded(x), expected, rtol=0, atol=1e-14)

@@ -174,6 +174,14 @@ class NRHybSur2dq15Fit(pySurrogateFit):
             return super(NRHybSur2dq15Fit, self).__call__(mapped_x)
 
 
+class NRSurE_q4NoSpin(pySurrogateFit):
+    """Map physical [q, e, meanano] to fitted [e, meanano, log(q)]."""
+
+    def __call__(self, x):
+        q, e, meanano = x
+        return super(NRSurE_q4NoSpin, self).__call__([e, meanano, np.log(q)])
+
+
 class MappedPolyFit1D_q10_q_to_nu(Polyfit1D):
     """
     Transforms the input before evaluating the fit. Used for the SpEC q 1 to 10
@@ -191,6 +199,7 @@ NODE_CLASSES = {
     "SpEC_q10_non_spinning": MappedPolyFit1D_q10_q_to_nu,
     "NRHybSur3dq8Fit": NRHybSur3dq8Fit,
     "NRHybSur2dq15Fit": NRHybSur2dq15Fit,
+    "NRSurE_q4NoSpin": NRSurE_q4NoSpin,
         }
 
 
