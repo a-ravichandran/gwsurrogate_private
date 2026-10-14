@@ -213,3 +213,52 @@ class SingleFunctionSurrogateTester(BaseTest):
         sfs2.load(TEST_FILE)
 
         check_cases(sfs2)
+
+
+class Eccentric22Tester(unittest.TestCase):
+
+    def test_overlap_matches_samples_despite_roundoff(self):
+        model = surrogate.EccentricDecomposedSurrogateSingleMode()
+        ti = .1 * np.arange(-40, 1)
+        tm = .1 * np.arange(-20, 21) + 4e-8
+        hi = np.full(len(ti), 2 + 3.j)
+        hm = np.full(len(tm), 2 + 3.j)
+        time, strain = model._stitch_inspiral_merger(ti, tm, hi, hm)
+        self.assertEqual(len(time), 61)
+        np.testing.assert_allclose(np.diff(time), .1, rtol=0, atol=1e-7)
+        np.testing.assert_allclose(strain, 2 + 3.j, rtol=0, atol=1e-14)
+        with self.assertRaisesRegex(ValueError, 'grids do not match'):
+            model._stitch_inspiral_merger(ti, tm + .04, hi, hm)
+        with self.assertRaisesRegex(ValueError, 'Insufficient'):
+            model._stitch_inspiral_merger(ti, .1 * np.arange(-1, 21), hi,
+                                         np.ones(22, dtype=complex))
+
+    def test_separate_time_shift_and_coorbital_interpolation(self):
+        domain = np.linspace(-10.05, -.05, 101)
+        merger_domain = np.arange(-2., 2.1, .1)
+        params = surrogate.ParamSpace('analytic', [
+            surrogate.ParamDim('q', 1., 4.), surrogate.ParamDim('e', 0., .35),
+            surrogate.ParamDim('meanano', 0., 2 * np.pi)])
+
+        def constant(value):
+            return nodeFunction.NodeFunction('constant', nodeFunction.DummyNodeFunction(value))
+
+        def piece(values):
+            return np.asarray(values)[None, :], [constant(1.)]
+
+        model = surrogate.EccentricDecomposedSurrogateSingleMode(
+            domain_inspiral=domain, domain_merger=merger_domain, param_space=params,
+            coorb_mode_data_inspiral={(2, 2): {
+                'amp': piece(np.ones(len(domain))), 'phase': piece(domain ** 2)}},
+            coorb_mode_data_merger={(2, 2): {
+                'amp': piece(np.ones(len(merger_domain))), 'phase': piece(merger_domain ** 2)}},
+            dynamics_surrogate=surrogate.SingleFunctionSurrogate(
+                'time', domain, params, *piece(domain)), time_shift_GPR=constant(-1.))
+        ti, tm, hi, hm = model._evaluate_22([2., .2, .5])
+        np.testing.assert_allclose(ti[[0, -1]], [-11., -1.1], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(hi, np.exp(-1.j * ((ti + 1) ** 2 - 1)), rtol=0, atol=2e-12)
+        np.testing.assert_allclose(hm, np.exp(-1.j * tm ** 2), rtol=0, atol=2e-12)
+        for options in ({'dtM': 0}, {'dtM': -.1}, {'dtM': .1, 'timesM': [-2, -1]},
+                        {'timesM': [-2, -3]}, {'fM_low': .01}):
+            with self.assertRaises(ValueError):
+                model([2., .2, .5], **options)

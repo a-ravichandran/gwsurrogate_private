@@ -1056,6 +1056,204 @@ class AlignedSpinCoOrbitalFrameSurrogate(ManyFunctionSurrogate):
         return self._coorbital_to_inertial_frame(h_coorb, h_22, \
             mode_list, dtM, timesM, fM_low, fM_ref, do_not_align)
 
+class EccentricDecomposedSurrogateSingleMode(object):
+    """
+    A surrogate for coorbital frame multimodal waveforms, which is built from
+    two component surrogates (ManyFunctionSurrogates); one for the inspiral, with
+    a domain that is the radial phase, and a second surrogate for the late-time,
+    with a domain that is time.
+    """
+
+    def __init__(self, name=None, domain_inspiral=None, domain_merger=None, param_space=None, \
+             coorb_mode_data_inspiral={(2, 2): {}}, coorb_mode_data_merger={(2, 2): {}},
+             dynamics_surrogate=None, time_shift_GPR=None):
+        """
+        name:               A descriptive name for this surrogate.
+
+        domain_inspiral:    A 1d array of the monotonically increasing radial
+                            phase values for the inspiral surrogate.
+
+        domain_merger:      A 1d array of the monotonically increasing time
+                            values for the merger surrogate.
+
+        param_space:        A ParamSpace for this surrogate.
+
+        coorb_mode_data_inspiral: A dictionary of modes with (l, m) integer
+                            keys, where the values are themselves dictionaries
+                            containing the coorbital frame waveform for that
+                            mode for the inspiral surrogate.
+
+        coorb_mode_data_merger: A dictionary of modes with (l, m) integer
+                            keys, where the values are themselves dictionaries
+                            containing the coorbital frame waveform for that
+                            mode for the merger surrogate.
+
+        """
+        self.mode_type = 'identity'
+        many_function_components_inspiral = {}
+        many_function_components_inspiral[(2,2)] = ('identity', \
+            coorb_mode_data_inspiral[(2,2)], {})
+        self.inspiral_surrogate = ManyFunctionSurrogate(name,
+                domain_inspiral, param_space, {}, many_function_components_inspiral,
+                self.mode_type)
+        many_function_components_merger = {}
+        many_function_components_merger[(2,2)] = ('identity', \
+            coorb_mode_data_merger[(2,2)], {})
+        self.merger_surrogate = ManyFunctionSurrogate(name,
+                domain_merger, param_space, {}, many_function_components_merger,
+                self.mode_type)
+        self.dynamics_surrogate = (SingleFunctionSurrogate()
+                if dynamics_surrogate is None else dynamics_surrogate)
+        self.time_shift_GPR = NodeFunction() if time_shift_GPR is None else time_shift_GPR
+
+    def rotate_to_real(self, arr, index):
+        # Get the complex number at the specified index
+        z = arr[index]
+
+        # Compute the phase factor
+        phase_factor = np.conj(z) / np.abs(z)
+
+        # Rotate the entire array
+        rotated_arr = arr * phase_factor
+
+        return rotated_arr
+
+    def taper(self, t, center, width, parity):
+        t = np.asarray(t)
+        result = np.zeros_like(t, dtype=float)
+
+        temp_t = (t - center) * parity + width / 2
+
+        # Masks
+        mask_low = temp_t <= 0
+        mask_high = temp_t >= width
+        mask_mid = (~mask_low) & (~mask_high)
+
+        # Assign boundary values
+        result[mask_low] = 0.0
+        result[mask_high] = 1.0
+
+        # Compute smooth transition only where needed
+        tt = temp_t[mask_mid]
+        exponent = np.clip(width / tt - width / (width - tt), -700, 700)
+        result[mask_mid] = 1.0 / (1.0 + np.exp(exponent))
+
+        return result
+
+    def interpolate_to_common_grid(self, t_new, time1, data1, time2, data2):
+        mask1 = t_new < time1[-1]
+        data1_interp = np.zeros_like(t_new,dtype=complex)
+        data1_interp[mask1] = _splinterp_Cwrapper(t_new[mask1], time1, data1)
+        mask2 = t_new > time2[0]
+        data2_interp = np.zeros_like(t_new,dtype=complex)
+        data2_interp[mask2] = _splinterp_Cwrapper(t_new[mask2], time2, data2)
+        return data1_interp, data2_interp
+
+    def interpolate_to_common_grid_linear(self, t_new, time1, data1, time2, data2):
+        data1_interp = np.interp(t_new, time1, data1, left=0.0, right=0.0)
+        data2_interp = np.interp(t_new, time2, data2, left=0.0, right=0.0)
+        return data1_interp, data2_interp
+
+    def _evaluate_22(self, x):
+        """Evaluate both 22 pieces with the source's time and phase conventions."""
+        if not np.array_equal(self.dynamics_surrogate.domain,
+                self.inspiral_surrogate.domain):
+            raise ValueError('Inspiral and dynamics domains must agree.')
+        x = self.inspiral_surrogate.param_space.nudge_params(x)
+        time_sparse = self.dynamics_surrogate(x) + self.time_shift_GPR(x)
+        if not np.all(np.isfinite(time_sparse)) or not np.all(np.diff(time_sparse) > 0):
+            raise ValueError('Evaluated inspiral time must be finite and increasing.')
+        time_merger = self.merger_surrogate.domain
+        dt_merger = time_merger[1] - time_merger[0]
+        if not np.allclose(np.diff(time_merger), dt_merger, rtol=1e-9, atol=1e-10):
+            raise ValueError('Merger times must have a uniform cadence.')
+        time_inspiral = np.arange(np.ceil(time_sparse[0] * 10) / 10,
+                np.floor(time_sparse[-1] * 10) / 10 + dt_merger, dt_merger)
+        if (time_inspiral[0] < time_sparse[0] - 1e-2
+                or time_inspiral[-1] > time_sparse[-1] + 1e-2):
+            raise ValueError('Inspiral sampling would extrapolate beyond the evaluated time domain.')
+        # Match the reference's not-a-knot spline and zero extrapolation.
+        # A natural spline of the complex strain changes the waveform.
+        inspiral = self.inspiral_surrogate._eval_sur(x, (2, 2))[0]
+        amp = _splinterp(time_inspiral, time_sparse, inspiral['amp'], ext=1)
+        phase = _splinterp(time_inspiral, time_sparse, inspiral['phase'], ext=1)
+        phase -= phase[np.argmin(np.abs(time_inspiral - time_merger[0]))]
+        merger = self.merger_surrogate._eval_sur(x, (2, 2))[0]
+        return (time_inspiral, time_merger,
+                amp * np.exp(-1.j * phase),
+                merger['amp'] * np.exp(-1.j * merger['phase']))
+
+    def _stitch_inspiral_merger(self, time_inspiral, time_merger, h_inspiral, h_merger):
+        """Blend over the middle half of matching overlap samples."""
+        i0 = np.argmin(np.abs(time_inspiral - time_merger[0]))
+        n_overlap = len(time_inspiral) - i0
+        if n_overlap < 4 or n_overlap >= len(time_merger):
+            raise ValueError('Insufficient inspiral/merger overlap or merger coverage.')
+        dt_merger = time_merger[1] - time_merger[0]
+        if not np.allclose(time_inspiral[i0:], time_merger[:n_overlap],
+                rtol=0, atol=dt_merger * 1e-5):
+            raise ValueError('Inspiral and merger overlap grids do not match.')
+        n_taper = n_overlap // 2
+        j_start = (n_overlap - n_taper) // 2
+        j_end = j_start + n_taper
+        i_start, i_end = i0 + j_start, i0 + j_end
+        time_taper = time_inspiral[i_start:i_end]
+        weights = self.taper(time_taper,
+                (time_taper[0] + time_taper[-1]) / 2,
+                time_taper[-1] - time_taper[0], 1)
+        times = np.concatenate((time_inspiral[:i_end], time_merger[j_end:]))
+        strain = np.concatenate((h_inspiral[:i_start],
+                (1 - weights) * h_inspiral[i_start:i_end]
+                + weights * h_merger[j_start:j_end], h_merger[j_end:]))
+        return times, strain
+
+    def __call__(self, x, fM_low=None, fM_ref=None, dtM=None,
+            timesM=None, dfM=None, freqsM=None, mode_list=None, ellMax=None,
+            precessing_opts=None, tidal_opts=None, par_dict=None,
+            return_dynamics=False, do_not_align=False):
+        """Return stitched dimensionless 22 strain and times, with no dynamics.
+
+        The native grid and phase convention follow the supplied inspiral and
+        merger models. Dynamics plus time_shift_GPR map radial phase to time;
+        inspiral phase is aligned at the merger's first sample. Use dtM or
+        timesM to resample the stitched waveform. Nonzero frequency cutoffs
+        and frequency reference alignment are not implemented in this step.
+        do_not_align retains the source convention during conversion checks.
+        """
+        if dfM is not None or freqsM is not None:
+            raise ValueError('Frequency sampling is not supported for a time-domain model.')
+        if mode_list is not None and mode_list != [(2, 2)]:
+            raise ValueError('Only the (2, 2) mode is supported at this time.')
+        if ellMax is not None and ellMax != 2:
+            raise ValueError('Only ellMax=2 is supported at this time.')
+        if any(option is not None for option in (precessing_opts, tidal_opts, par_dict)):
+            raise ValueError('Precessing, tidal and additional parameters are unsupported.')
+        if return_dynamics:
+            raise ValueError('Frame dynamics are not available for this model.')
+        if fM_low not in (None, 0) or (not do_not_align and fM_ref not in (None, 0)):
+            raise ValueError('Nonzero frequency cutoffs/reference alignment are not implemented.')
+        if dtM is not None and timesM is not None:
+            raise ValueError('Cannot specify both dtM and timesM.')
+        if dtM is not None and (not np.isfinite(dtM) or dtM <= 0):
+            raise ValueError('dtM must be finite and positive.')
+
+        times, strain = self._stitch_inspiral_merger(*self._evaluate_22(x))
+        if timesM is not None:
+            requested = np.array(timesM, dtype=float, copy=True)
+            if (requested.ndim != 1 or len(requested) == 0
+                    or not np.all(np.isfinite(requested))
+                    or not np.all(np.diff(requested) > 0)):
+                raise ValueError('timesM must be a nonempty, finite, increasing array.')
+            if requested[0] < times[0] or requested[-1] > times[-1]:
+                raise ValueError('timesM must lie within the stitched waveform domain.')
+        elif dtM is not None:
+            count = int(np.floor((times[-1] - times[0]) / dtM)) + 1
+            requested = times[0] + dtM * np.arange(count)
+        else:
+            return times, {(2, 2): strain}, None
+        return requested, {(2, 2): _splinterp(requested, times, strain)}, None
+
+
 class AlignedSpinCoOrbitalFrameSurrogateTidal(AlignedSpinCoOrbitalFrameSurrogate):
     """
     A surrogate for coorbital frame multimodal waveforms, where each waveform
