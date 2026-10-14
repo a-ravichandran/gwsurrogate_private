@@ -2176,7 +2176,13 @@ A class for the NRSurE_q4NoSpin surrogate model presented in Ravichandran et. al
 Nonspinning, nonhybrid eccentric waveforms. Supply zero spin vectors and both
 e and meanano (radians). Omit f_low/f_ref: the parameters set the full waveform
 length, and the phase follows the supplied inspiral/merger convention.
-The loaded data's parameter space supplies the q/e/meanano bounds.
+The source configuration's nominal domain is 1 <= q <= 4, 0 <= e <= 0.35,
+and 0 <= meanano <= 2*pi. No mean-anomaly wrapping is applied. The saved fit
+space has q buffers [0.99, 4.01] and augmented anomaly bounds [-pi, 3*pi];
+the public anomaly range remains [0, 2*pi]. The existing numerical
+boundary-nudging tolerance applies to the loaded parameter space. These buffers do not
+establish additional physical validity; extrapolation outside the loaded
+parameter space is unsupported.
 
 Load using an explicit local NRSurE_q4NoSpin.h5 path. No released download is
 registered yet. Basis tolerance options are currently unsupported.
@@ -2198,7 +2204,7 @@ map in dimensionless units, with no merger or spin-frame dynamics.
         # hard_lim -> raise error when outside lims
         # Format is [qMax, chiMax].
         soft_param_lims = [4.01, 0.]
-        hard_param_lims = [4.01, 0.]
+        hard_param_lims = [8.01, 0.]
         super(NRSurE_q4NoSpin, self).__init__(self.__class__.__name__, \
             domain_type, keywords, soft_param_lims, hard_param_lims,
             basis_tol_opts=basis_tol_opts)
@@ -2229,6 +2235,8 @@ map in dimensionless units, with no merger or spin-frame dynamics.
     def _check_spins(chiA0, chiB0):
         if np.any(np.asarray(chiA0) != 0) or np.any(np.asarray(chiB0) != 0):
             raise ValueError('The model does not support spins!')
+        if np.shape(chiA0) != (3,) or np.shape(chiB0) != (3,):
+            raise ValueError('chiA0 and chiB0 must be spin vectors of length 3.')
 
     def _check_params(self, q, chiA0, chiB0, precessing_opts, tidal_opts, par_dict):
         self._check_spins(chiA0, chiB0)
@@ -2248,6 +2256,9 @@ map in dimensionless units, with no merger or spin-frame dynamics.
             raise ValueError('Both e and meanano must be specified for this model.')
         if not np.all(np.isfinite([q, e, meanano])):
             raise ValueError('q, e and meanano must be finite.')
+        # Augmented training coordinates do not expand the public anomaly range.
+        if meanano < -1e-14 or meanano > 2*np.pi + 1e-14:
+            raise ValueError('meanano must lie in [0, 2*pi].')
         if par_dict is not None:
             raise ValueError('Expected par_dict to be None.')
         x = [q, e, meanano]

@@ -74,7 +74,7 @@ def test_nonzero_spins_always_rejected(model, skip, which, spin):
     {'e': -.1}, {'e': .5}, {'meanano': -1.}, {'meanano': 7.},
 ])
 def test_invalid_eccentric_requests(model, options):
-    with pytest.raises((ValueError, Exception)):
+    with pytest.raises(Exception):
         evaluate(model, **options)
 
 
@@ -123,3 +123,99 @@ def test_existing_model_dispatch_unchanged():
         model(2., [0, 0, 0], [0, 0, 0])
     with pytest.raises(ValueError, match='Eccentric parameters are unsupported'):
         model(2., [0, 0, 0], [0, 0, 0], f_low=.01, e=.2, meanano=.5)
+
+
+@pytest.mark.parametrize('e,anomaly', [(0., 0.), (0., 2*np.pi), (.35, 0.), (.35, 2*np.pi)])
+def test_parameter_boundaries_and_roundoff(model, e, anomaly):
+    for q in (1., 4.):
+        time, strain, _ = model(q, [0, 0, 0], [0, 0, 0], e=e, meanano=anomaly)
+        assert np.all(np.diff(time) > 0)
+        assert all(np.all(np.isfinite(values)) for values in strain.values())
+    # Existing ParamSpace semantics admit only numerical roundoff beyond bounds.
+    evaluate(model, e=-1e-14, meanano=2*np.pi + 1e-14)
+
+
+@pytest.mark.parametrize('skip', [False, True])
+@pytest.mark.parametrize('q,e,anomaly', [
+    (.9, .2, .5), (5., .2, .5), (2., -1e-5, .5),
+    (2., .35001, .5), (2., .2, -1e-5), (2., .2, 2*np.pi + 1e-5)])
+def test_extrapolation_rejected_even_when_generic_checks_skipped(model, skip, q, e, anomaly):
+    with pytest.raises(Exception):
+        model(q, [0, 0, 0], [0, 0, 0], e=e, meanano=anomaly, skip_param_checks=skip)
+
+
+@pytest.mark.parametrize('options', [
+    {'times': []}, {'times': [[-2., -1.]]}, {'times': [-2., -2.]},
+    {'times': [-2., np.nan]}, {'times': [-1e5, 0.]},
+    {'dt': np.nan}, {'dt': np.inf}, {'dt': -.1}, {'dt': 0.},
+    {'dt': .1, 'times': [-2., -1.]}, {'mode_list': [(2, -2)]},
+    {'ellMax': 1}, {'ellMax': 2.5}, {'ellMax': 4},
+])
+def test_sampling_and_mode_errors(model, options):
+    options = dict(options)
+    if 'times' in options:
+        options['times'] = np.asarray(options['times'])
+    with pytest.raises(ValueError):
+        evaluate(model, **options)
+
+
+@pytest.mark.parametrize('mass', [20., 60., 100., 1e6])
+def test_physical_domain_endpoints_roundtrip(model, mass):
+    time, strain, _ = evaluate(model, mode_list=[(2, 2)])
+    scale = mass * public._gwtools.Msuninsec
+    requested = time[[0, -1]] * scale
+    original = requested.copy()
+    returned, sampled, _ = evaluate(model, mode_list=[(2, 2)],
+        M=mass, dist_mpc=100., units='mks', times=requested)
+    np.testing.assert_array_equal(requested, original)
+    np.testing.assert_allclose(returned, requested, rtol=1e-15, atol=1e-17)
+    amplitude = scale * public._gwtools.c / (1e8 * public._gwtools.PC_SI)
+    np.testing.assert_allclose(sampled[(2, 2)], amplitude * strain[(2, 2)][[0, -1]],
+                               rtol=1e-12, atol=1e-30)
+
+
+@pytest.mark.parametrize('spin', [[], [0., 0.], [0., 0., 0., 0.], 0.])
+def test_zero_spins_still_require_vectors(model, spin):
+    with pytest.raises(ValueError, match='spin vectors of length 3'):
+        model(2., spin, [0, 0, 0], e=.2, meanano=.5)
+
+
+def test_bad_dynamics_and_merger_grids_fail_clearly(model, monkeypatch):
+    dimless = model._sur_dimless
+    original = dimless.dynamics_surrogate
+    class BadDynamics:
+        domain = original.domain
+        def __call__(self, x):
+            return np.zeros(len(self.domain))
+    monkeypatch.setattr(dimless, 'dynamics_surrogate', BadDynamics())
+    with pytest.raises(ValueError, match='finite and increasing'):
+        evaluate(model)
+    monkeypatch.setattr(dimless, 'dynamics_surrogate', original)
+    dimless.merger_surrogate.domain[2] += .01
+    with pytest.raises(ValueError, match='uniform cadence'):
+        evaluate(model)
+
+
+@pytest.mark.parametrize('overlap', [4, 5, 6, 7, 10, 11])
+def test_short_even_and_odd_overlap_has_one_uniform_join(model, overlap):
+    stitch = model._sur_dimless._stitch_inspiral_merger
+    ti = .1 * np.arange(-40, -20 + overlap)
+    tm = .1 * np.arange(-20, 21) + 4e-8
+    time, strain = stitch(ti, tm, np.ones(len(ti)), np.full(len(tm), 3.))
+    assert len(time) == 61
+    np.testing.assert_allclose(np.diff(time), .1, rtol=0, atol=1e-7)
+    assert strain[0] == 1. and strain[-1] == 3.
+    assert np.all((strain >= 1.) & (strain <= 3.))
+    assert np.all(np.diff(strain) >= 0.)
+
+
+@pytest.mark.parametrize('skip', [False, True])
+@pytest.mark.parametrize('anomaly', [-.1, 2*np.pi + .1])
+def test_augmented_training_bounds_do_not_expand_public_anomaly_range(model, skip, anomaly):
+    # Match the wider fit bounds in the supplied builder pickle. Public checks
+    # must reject these requests before the fit/container checks can accept them.
+    dimension = model._sur_dimless.inspiral_surrogate.param_space._params[2]
+    dimension.min_val, dimension.max_val = -np.pi, 3*np.pi
+    dimension.tol_min, dimension.tol_max = -np.pi + dimension.tol, 3*np.pi - dimension.tol
+    with pytest.raises(ValueError, match=r'meanano must lie in \[0, 2\*pi\]'):
+        model(2., [0, 0, 0], [0, 0, 0], e=.2, meanano=anomaly, skip_param_checks=skip)
