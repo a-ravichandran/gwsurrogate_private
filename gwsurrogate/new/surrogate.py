@@ -1232,13 +1232,22 @@ class EccentricDecomposedSurrogateSingleMode(object):
             coorb_inspiral = dict(zip(coorb_modes,
                     _splinterp_Cwrapper_many_notaknot(time_inspiral, time_sparse, datasets, ext=1)))
         h_inspiral, h_merger = {}, {}
+        phase_factors = {}
         for mode in mode_list:
+            m = mode[1]
+            if m not in phase_factors:
+                # Each selected m shares the orbital phase across ell.
+                # Keep the direct exponentials and separate time grids.
+                coefficient = -1.j if m == 2 else -.5j * m
+                phase_factors[m] = (np.exp(coefficient * phase),
+                        np.exp(coefficient * merger['phase']))
+            factor_inspiral, factor_merger = phase_factors[m]
             if mode == (2, 2):
-                h_inspiral[mode] = amp * np.exp(-1.j * phase)
-                h_merger[mode] = merger['amp'] * np.exp(-1.j * merger['phase'])
+                h_inspiral[mode] = amp * factor_inspiral
+                h_merger[mode] = merger['amp'] * factor_merger
             else:
-                h_inspiral[mode] = coorb_inspiral[mode] * np.exp(-.5j * mode[1] * phase)
-                h_merger[mode] = coorb_merger[mode] * np.exp(-.5j * mode[1] * merger['phase'])
+                h_inspiral[mode] = coorb_inspiral[mode] * factor_inspiral
+                h_merger[mode] = coorb_merger[mode] * factor_merger
         result = (time_inspiral, time_merger, h_inspiral, h_merger)
         if return_dynamics:
             return result + ({'radial_phase': self.dynamics_surrogate.domain.copy(),
