@@ -1,3 +1,3 @@
 [submodule "gwsurrogate/eval_pysur"]
 	path = gwsurrogate/eval_pysur
-	url = git@github.com:sxs-collaboration/eval_pysur.git
+	url = git@github.com:a-ravichandran/eval_pysur_private.git
